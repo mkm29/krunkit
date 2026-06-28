@@ -37,6 +37,19 @@ extern "C" {
 const VIRGLRENDERER_VENUS: u32 = 1 << 6;
 const VIRGLRENDERER_NO_VIRGL: u32 = 1 << 7;
 
+/// Maximum guest RAM (MiB) krunkit will configure. This is the operator-facing cap; it sits
+/// under [`IPA_RAM_VRAM_BUDGET_MIB`], leaving room for the Venus/Vulkan VRAM reservation.
+///
+/// It is bounded by libkrun's guest IPA window, not by host RAM. libkrun currently maps a
+/// 36-bit guest IPA (64 GiB) and reserves ~2 GiB for the RAM start address + rounding, so the
+/// usable RAM+VRAM budget is 62 GiB and the chosen RAM cap is 60 GiB. When libkrun auto-sizes
+/// the guest IPA to fit larger guests (40-bit / 1 TiB on macOS 15+, as QEMU's HVF backend
+/// already does), raise these two constants to the negotiated window -- or, preferably, query
+/// it from libkrun once an API exists.
+const MAX_RAM_MIB: u32 = 61440; // 60 GiB
+/// Total guest physical address space (MiB) available for RAM + VRAM, set by libkrun's IPA window.
+const IPA_RAM_VRAM_BUDGET_MIB: u64 = 63488; // 62 GiB = 64 GiB (36-bit IPA) - 2 GiB (start + rounding)
+
 /// The logging library will attempt to use escape sequences for things such as color if the target
 /// supports it. However, if the target does not support these escape sequences, the library will
 /// not force it and ignore them.
@@ -159,10 +172,10 @@ impl TryFrom<Args> for KrunContext {
 
         if args.memory == 0 {
             return Err(anyhow!("zero MiB RAM inputted (invalid)"));
-        } else if args.memory > 61440 {
-            // Limit RAM to 60 GiB of the 62 GiB upper bound to leave room for VRAM.
+        } else if args.memory > MAX_RAM_MIB {
             return Err(anyhow!(
-                "requested RAM larger than upper limit of 61440 MiB"
+                "requested RAM {} MiB exceeds the {MAX_RAM_MIB} MiB cap imposed by libkrun's current guest IPA window",
+                args.memory
             ));
         }
 
@@ -173,9 +186,12 @@ impl TryFrom<Args> for KrunContext {
         // Temporarily enable GPU by default
         let virgl_flags = VIRGLRENDERER_VENUS | VIRGLRENDERER_NO_VIRGL;
         let sys = sysinfo::System::new_all();
-        // Limit RAM + VRAM to 64 GB (36 bit IPA address limit) minus 2 GB (start address plus rounding).
+        // Fit RAM + VRAM within libkrun's guest IPA budget (see IPA_RAM_VRAM_BUDGET_MIB).
         let rounded_mem = ((args.memory as u64) / 1024 + 1) * 1024;
-        let vram = std::cmp::min((63488 - rounded_mem) * 1024 * 1024, sys.total_memory());
+        let vram = std::cmp::min(
+            IPA_RAM_VRAM_BUDGET_MIB.saturating_sub(rounded_mem) * 1024 * 1024,
+            sys.total_memory(),
+        );
         if unsafe { krun_set_gpu_options2(id, virgl_flags, vram) } < 0 {
             return Err(anyhow!("unable to set krun vCPU/RAM configuration"));
         }
